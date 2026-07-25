@@ -1,0 +1,68 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: netops-backend
+
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:postgres}:${DB_PORT:5432}/${DB_NAME:netops}
+    username: ${DB_USER:netops_app}
+    password: ${DB_PASSWORD_FILE:/run/secrets/db_password}
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        format_sql: true
+    show-sql: false
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+
+  ai:
+    ollama:
+      base-url: ${OLLAMA_HOST:http://ollama:11434}
+      chat:
+        model: ${OLLAMA_MODEL:deepseek-r1:1.5b}
+        options:
+          temperature: 0.3
+    vectorstore:
+      pgvector:
+        table-name: incident_knowledge_base
+        dimensions: 1536
+        index-type: HNSW
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: ${JWK_SET_URI:http://auth-server:9000/oauth2/jwks}
+
+netops:
+  monitor:
+    poll-interval-ms: 15000
+    inactivity-threshold-seconds: 60
+  resilience:
+    flush-interval-ms: 10000
+  security:
+    jwk-set-uri: ${JWK_SET_URI:http://auth-server:9000/oauth2/jwks}
+  firebase:
+    service-account-path: /run/secrets/firebase_service_account
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    com.netops.backend: INFO
+    org.springframework.ai: DEBUG
