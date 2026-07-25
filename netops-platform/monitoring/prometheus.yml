@@ -1,0 +1,20 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: "netops-backend"
+    metrics_path: "/actuator/prometheus"
+    static_configs:
+      - targets: ["netops-backend:8080"]
+
+  - job_name: "node-exporters"
+    static_configs:
+      - targets:
+          - "node-1-exporter:9100"
+          - "node-2-exporter:9100"
+          - "node-3-exporter:9100"
+          - "node-4-exporter:9100"
+          - "node-5-exporter:9100"
+          - "node-6-exporter:9100"
+          - "node-7-exporter:9100"
+          - "node-8-exporter:9100"
