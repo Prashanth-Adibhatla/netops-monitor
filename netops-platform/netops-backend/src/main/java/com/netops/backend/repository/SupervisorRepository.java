@@ -10,4 +10,5 @@ public interface SupervisorRepository extends JpaRepository<Supervisor, Long> {
     List<Supervisor> findByVlanId(Long vlanId);
     Optional<Supervisor> findByUsername(String username);
     Optional<Supervisor> findByVlan_VlanNumber(Integer vlanNumber);
+    List<Supervisor> findAllByVlan_VlanNumber(Integer vlanNumber);
 }

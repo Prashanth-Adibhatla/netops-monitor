@@ -20,10 +20,11 @@ import java.nio.file.Files;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPrivateCrtKey;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
-import java.security.spec.X509EncodedKeySpec;
+import java.security.spec.RSAPublicKeySpec;
 import java.util.Base64;
 import java.util.UUID;
 
@@ -60,7 +61,14 @@ public class KeyConfig {
     }
 
     private RSAKey loadRsaKeyFromPem(File keyFile) throws Exception {
-        String pem = Files.readString(keyFile.toPath())
+        String raw = Files.readString(keyFile.toPath());
+        if (!raw.contains("BEGIN PRIVATE KEY")) {
+            log.warn("Signing key at {} is not a PKCS#8 PEM private key - falling back to ephemeral RSA keypair.",
+                    keyFile.getPath());
+            return generateEphemeralRsaKey();
+        }
+
+        String pem = raw
                 .replace("-----BEGIN PRIVATE KEY-----", "")
                 .replace("-----END PRIVATE KEY-----", "")
                 .replaceAll("\\s", "");
@@ -70,10 +78,16 @@ public class KeyConfig {
         KeyFactory kf = KeyFactory.getInstance("RSA");
         RSAPrivateKey privateKey = (RSAPrivateKey) kf.generatePrivate(spec);
 
-        // Public key is derived; for simplicity we regenerate a matching keypair
-        // here is not possible from private key alone in the general case, so in
-        // practice store the full PKCS12/keystore instead. For this local demo,
-        // fall back to ephemeral generation if only a private key is supplied.
+        if (privateKey instanceof RSAPrivateCrtKey crtKey) {
+            RSAPublicKeySpec publicKeySpec = new RSAPublicKeySpec(crtKey.getModulus(), crtKey.getPublicExponent());
+            RSAPublicKey publicKey = (RSAPublicKey) kf.generatePublic(publicKeySpec);
+            return new RSAKey.Builder(publicKey)
+                    .privateKey(privateKey)
+                    .keyID("netops-persistent-rsa")
+                    .build();
+        }
+
+        log.warn("Loaded RSA key is not an RSAPrivateCrtKey - falling back to ephemeral RSA keypair.");
         return generateEphemeralRsaKey();
     }
 

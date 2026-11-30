@@ -1,6 +1,8 @@
 package com.netops.backend.service;
 
 import com.netops.backend.entity.SnsMessage;
+import com.netops.backend.repository.SnsMessageRepository;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -10,35 +12,34 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Per architecture decision: if PostgreSQL or the SNS service is unreachable, the
- * Desktop frontend is alerted directly (via /api/health, polled or subscribed to),
- * and failed notification dispatches are queued in-memory until dependencies recover,
- * at which point the queue is flushed automatically.
- *
- * This is intentionally a lightweight in-memory queue (no Kafka/RabbitMQ) given the
- * local-only deployment scope.
+ * Lightweight in-memory retry queue for failed notification dispatches.
+ * Stores message IDs (not detached JPA entities) so retries re-fetch inside a
+ * fresh transaction without LazyInitializationException.
  */
 @Slf4j
 @Service
+@RequiredArgsConstructor
 public class ResilienceQueueService {
 
-    private final Queue<SnsMessage> pendingRetryQueue = new ConcurrentLinkedQueue<>();
+    private final Queue<Long> pendingRetryQueue = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean desktopAlertActive = new AtomicBoolean(false);
 
     private final SnsNotificationService snsNotificationService;
-
-    public ResilienceQueueService(SnsNotificationService snsNotificationService) {
-        this.snsNotificationService = snsNotificationService;
-    }
+    private final SnsMessageRepository snsMessageRepository;
 
     public void enqueueForRetry(SnsMessage message) {
+        if (message.getId() == null) {
+            return;
+        }
         message.setStatus(SnsMessage.DeliveryStatus.QUEUED);
-        pendingRetryQueue.add(message);
+        snsMessageRepository.save(message);
+        if (!pendingRetryQueue.contains(message.getId())) {
+            pendingRetryQueue.add(message.getId());
+        }
         desktopAlertActive.set(true);
         log.warn("Queued SNS message {} for retry. Queue size: {}", message.getId(), pendingRetryQueue.size());
     }
 
-    /** Polled by DesktopHealthController to render the alert banner */
     public boolean isDesktopAlertActive() {
         return desktopAlertActive.get();
     }
@@ -47,7 +48,6 @@ public class ResilienceQueueService {
         return pendingRetryQueue.size();
     }
 
-    /** Attempts to flush the queue every 10 seconds once dependencies recover */
     @Scheduled(fixedRateString = "${netops.resilience.flush-interval-ms:10000}")
     public void flushQueue() {
         if (pendingRetryQueue.isEmpty()) {
@@ -56,10 +56,10 @@ public class ResilienceQueueService {
 
         log.info("Attempting to flush {} queued SNS message(s)", pendingRetryQueue.size());
 
-        SnsMessage message;
-        while ((message = pendingRetryQueue.peek()) != null) {
+        Long messageId;
+        while ((messageId = pendingRetryQueue.peek()) != null) {
             try {
-                snsNotificationService.dispatch(message);
+                snsNotificationService.dispatchById(messageId);
                 pendingRetryQueue.poll();
             } catch (Exception ex) {
                 log.warn("Dependencies still unavailable, halting flush: {}", ex.getMessage());

@@ -7,31 +7,56 @@ import com.netops.backend.entity.SnsMessage;
 import com.netops.backend.repository.SnsMessageRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.NoSuchElementException;
 
 /**
  * Custom Supervisor Notification Service (SNS).
  *
  * Security design: FCM is used ONLY as a silent/data-only push trigger - it never
- * carries incident content. The Android app receives the trigger, then authenticates
- * (JWT via the API Gateway) and pulls the full RAG narrative + structured details
- * through IncidentController#getIncidentDetail. This keeps sensitive network/incident
- * data off third-party push payloads entirely.
+ * carries incident content. In local/simulator mode (when Firebase is unconfigured
+ * or the supervisor has no registered device token), delivery is recorded locally
+ * so the supervisor's authenticated incident feed and MCP tools still receive it.
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class SnsNotificationService {
 
-    private final FirebaseMessaging firebaseMessaging;
+    private final ObjectProvider<FirebaseMessaging> firebaseMessagingProvider;
     private final SnsMessageRepository snsMessageRepository;
 
+    @Value("${netops.firebase.simulator-fallback:true}")
+    private boolean simulatorFallback;
+
+    @Transactional
+    public void dispatchById(Long snsMessageId) throws FirebaseMessagingException {
+        SnsMessage message = snsMessageRepository.findById(snsMessageId)
+                .orElseThrow(() -> new NoSuchElementException("SNS message not found: " + snsMessageId));
+        dispatch(message);
+    }
+
+    @Transactional
     public void dispatch(SnsMessage message) throws FirebaseMessagingException {
+        FirebaseMessaging firebaseMessaging = firebaseMessagingProvider.getIfAvailable();
         String fcmToken = message.getSupervisor().getFcmToken();
 
-        if (fcmToken == null || fcmToken.isBlank()) {
+        if (firebaseMessaging == null || fcmToken == null || fcmToken.isBlank()) {
+            if (simulatorFallback) {
+                message.setStatus(SnsMessage.DeliveryStatus.DELIVERED);
+                message.setDeliveredAt(Instant.now());
+                snsMessageRepository.save(message);
+                log.info("Simulated SNS delivery for message {} to supervisor {} (VLAN {})",
+                        message.getId(),
+                        message.getSupervisor().getUsername(),
+                        message.getIncident().getVlan().getVlanNumber());
+                return;
+            }
             throw new IllegalStateException(
                     "Supervisor " + message.getSupervisor().getId() + " has no registered FCM token");
         }

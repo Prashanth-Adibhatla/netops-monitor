@@ -4,11 +4,13 @@ server:
 spring:
   application:
     name: auth-server
+  config:
+    import: optional:configtree:/run/secrets/
 
   datasource:
     url: jdbc:postgresql://${DB_HOST:postgres}:${DB_PORT:5432}/${DB_NAME:netops}
     username: ${DB_USER:netops_app}
-    password: ${DB_PASSWORD_FILE:/run/secrets/db_password}
+    password: ${DB_PASSWORD:${db_password:changeme_dev_password}}
 
   jpa:
     hibernate:

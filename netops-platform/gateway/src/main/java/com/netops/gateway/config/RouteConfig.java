@@ -20,8 +20,13 @@ public class RouteConfig {
                 .route("oauth2-token", r -> r.path("/oauth2/**")
                         .uri("http://auth-server:9000"))
 
-                // All incident/admin/health API calls go to netops-backend
-                .route("netops-backend", r -> r.path("/api/incidents/**", "/api/admin/**", "/api/health/**")
+                // All incident/admin/health/simulator API calls go to netops-backend
+                .route("netops-backend", r -> r.path(
+                                "/api/incidents/**",
+                                "/api/admin/**",
+                                "/api/health/**",
+                                "/api/simulator/**"
+                        )
                         .uri("http://netops-backend:8080"))
 
                 .build();

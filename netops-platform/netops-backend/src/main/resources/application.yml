@@ -4,11 +4,13 @@ server:
 spring:
   application:
     name: netops-backend
+  config:
+    import: optional:configtree:/run/secrets/
 
   datasource:
     url: jdbc:postgresql://${DB_HOST:postgres}:${DB_PORT:5432}/${DB_NAME:netops}
     username: ${DB_USER:netops_app}
-    password: ${DB_PASSWORD_FILE:/run/secrets/db_password}
+    password: ${DB_PASSWORD:${db_password:changeme_dev_password}}
 
   jpa:
     hibernate:
@@ -30,11 +32,15 @@ spring:
         model: ${OLLAMA_MODEL:deepseek-r1:1.5b}
         options:
           temperature: 0.3
+      embedding:
+        options:
+          model: ${OLLAMA_EMBEDDING_MODEL:nomic-embed-text}
     vectorstore:
       pgvector:
         table-name: incident_knowledge_base
-        dimensions: 1536
+        dimensions: ${PGVECTOR_DIMENSIONS:768}
         index-type: HNSW
+        initialize-schema: true
 
   security:
     oauth2:
@@ -46,12 +52,15 @@ netops:
   monitor:
     poll-interval-ms: 15000
     inactivity-threshold-seconds: 60
+  rag:
+    similarity-threshold: 0.70
   resilience:
     flush-interval-ms: 10000
   security:
     jwk-set-uri: ${JWK_SET_URI:http://auth-server:9000/oauth2/jwks}
   firebase:
     service-account-path: /run/secrets/firebase_service_account
+    simulator-fallback: true
 
 management:
   endpoints:

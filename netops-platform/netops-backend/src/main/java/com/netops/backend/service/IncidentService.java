@@ -1,5 +1,6 @@
 package com.netops.backend.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.netops.backend.dto.IncidentDetailDto;
 import com.netops.backend.dto.RagGenerationResult;
 import com.netops.backend.dto.ResolutionReportRequest;
@@ -11,7 +12,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 
 @Slf4j
@@ -28,11 +31,8 @@ public class IncidentService {
     private final SnsNotificationService snsNotificationService;
     private final KnowledgeBaseIndexingService knowledgeBaseIndexingService;
     private final ResilienceQueueService resilienceQueueService;
+    private final ObjectMapper objectMapper;
 
-    /**
-     * Entry point called by the scheduler (or any other detector) when an
-     * inactivity/degradation event is observed.
-     */
     @Transactional
     public Incident raiseIncident(NetworkNode node, Incident.IncidentType type,
                                    Incident.Severity severity, String rawDiagnostics) {
@@ -48,7 +48,8 @@ public class IncidentService {
                 .build();
 
         incident = incidentRepository.save(incident);
-        log.info("Incident {} raised for node {} (VLAN {})", incident.getId(), node.getHostname(), node.getVlan().getVlanNumber());
+        log.info("Incident {} raised for node {} (VLAN {})",
+                incident.getId(), node.getHostname(), node.getVlan().getVlanNumber());
 
         dispatchNotification(incident);
 
@@ -56,65 +57,68 @@ public class IncidentService {
     }
 
     private void dispatchNotification(Incident incident) {
-        // Resolve responsible supervisor for this VLAN from PostgreSQL
-        Supervisor supervisor = supervisorRepository.findByVlan_VlanNumber(incident.getVlan().getVlanNumber())
-                .orElseThrow(() -> new NoSuchElementException(
-                        "No supervisor assigned to VLAN " + incident.getVlan().getVlanNumber()));
+        Integer vlanNumber = incident.getVlan().getVlanNumber();
+        List<Supervisor> supervisors = supervisorRepository.findAllByVlan_VlanNumber(vlanNumber);
+        if (supervisors.isEmpty()) {
+            log.warn("No supervisor assigned to VLAN {} - incident {} remains OPEN without notification",
+                    vlanNumber, incident.getId());
+            return;
+        }
 
-        // Attempt RAG narrative generation - gracefully degrades if unreachable
         RagGenerationResult ragResult = ragIncidentService.generateIncidentNarrative(incident);
+        String structuredDetails = buildStructuredDetails(incident, ragResult);
 
-        String structuredDetails = buildStructuredDetails(incident);
+        boolean anyDispatched = false;
+        for (Supervisor supervisor : supervisors) {
+            SnsMessage message = SnsMessage.builder()
+                    .incident(incident)
+                    .supervisor(supervisor)
+                    .ragNarrative(ragResult.isAvailable() ? ragResult.getNarrative() : null)
+                    .structuredDetails(structuredDetails)
+                    .status(SnsMessage.DeliveryStatus.PENDING)
+                    .createdAt(Instant.now())
+                    .build();
 
-        SnsMessage message = SnsMessage.builder()
-                .incident(incident)
-                .supervisor(supervisor)
-                .ragNarrative(ragResult.isAvailable() ? ragResult.getNarrative() : null)
-                .structuredDetails(structuredDetails)
-                .status(SnsMessage.DeliveryStatus.PENDING)
-                .createdAt(Instant.now())
-                .build();
+            message = snsMessageRepository.save(message);
 
-        message = snsMessageRepository.save(message);
+            try {
+                snsNotificationService.dispatch(message);
+                anyDispatched = true;
+            } catch (Exception ex) {
+                log.error("SNS dispatch failed for message {}: {}", message.getId(), ex.getMessage());
+                resilienceQueueService.enqueueForRetry(message);
+            }
+        }
 
-        try {
-            snsNotificationService.dispatch(message);
+        if (anyDispatched) {
             incident.setStatus(Incident.IncidentStatus.NOTIFIED);
             incidentRepository.save(incident);
-        } catch (Exception ex) {
-            // PostgreSQL/SNS unreachable path: queue locally, alert desktop frontend
-            log.error("SNS dispatch failed for message {}: {}", message.getId(), ex.getMessage());
-            resilienceQueueService.enqueueForRetry(message);
         }
     }
 
     /**
-     * Deterministically built from Incident/Node/Vlan data - never touched by the LLM,
-     * per the architecture decision to avoid hallucinated error codes/metrics.
+     * Deterministically built from Incident/Node/Vlan data using Jackson so
+     * rawDiagnostics is always validly escaped JSON.
      */
-    public String buildStructuredDetails(Incident incident) {
-        return """
-                {
-                  "incidentId": %d,
-                  "node": "%s",
-                  "vlan": %d,
-                  "type": "%s",
-                  "severity": "%s",
-                  "detectedAt": "%s",
-                  "rawDiagnostics": %s
-                }
-                """.formatted(
-                incident.getId(),
-                incident.getNode().getHostname(),
-                incident.getVlan().getVlanNumber(),
-                incident.getType(),
-                incident.getSeverity(),
-                incident.getDetectedAt(),
-                incident.getRawDiagnostics()
-        );
+    public String buildStructuredDetails(Incident incident, RagGenerationResult ragResult) {
+        try {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("incidentId", incident.getId());
+            payload.put("node", incident.getNode().getHostname());
+            payload.put("vlan", incident.getVlan().getVlanNumber());
+            payload.put("type", incident.getType().name());
+            payload.put("severity", incident.getSeverity().name());
+            payload.put("detectedAt", incident.getDetectedAt().toString());
+            payload.put("novelIncident", ragResult != null && ragResult.isNovelIncident());
+            payload.put("matchedHistoricalCount", ragResult != null ? ragResult.getMatchedIncidentCount() : 0);
+            payload.put("rawDiagnostics", incident.getRawDiagnostics());
+            return objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(payload);
+        } catch (Exception ex) {
+            return "{\"incidentId\":" + incident.getId() + ",\"error\":\"serialization_failed\"}";
+        }
     }
 
-    @Transactional(readOnly = true)
+    @Transactional
     public IncidentDetailDto getIncidentDetailForSupervisor(Long snsMessageId, Long requestingSupervisorId) {
         SnsMessage message = snsMessageRepository.findById(snsMessageId)
                 .orElseThrow(() -> new NoSuchElementException("Message not found: " + snsMessageId));
@@ -123,27 +127,13 @@ public class IncidentService {
             throw new SecurityException("Supervisor is not authorized to view this incident");
         }
 
-        // Mark as read on first authenticated fetch
         if (message.getReadAt() == null) {
             message.setReadAt(Instant.now());
             message.setStatus(SnsMessage.DeliveryStatus.READ);
             snsMessageRepository.save(message);
         }
 
-        Incident incident = message.getIncident();
-
-        return IncidentDetailDto.builder()
-                .incidentId(incident.getId())
-                .snsMessageId(message.getId())
-                .nodeHostname(incident.getNode().getHostname())
-                .vlanNumber(incident.getVlan().getVlanNumber())
-                .incidentType(incident.getType().name())
-                .severity(incident.getSeverity().name())
-                .detectedAt(incident.getDetectedAt().toString())
-                .ragNarrative(message.getRagNarrative())
-                .structuredDetails(message.getStructuredDetails())
-                .status(message.getStatus().name())
-                .build();
+        return toDetailDto(message);
     }
 
     @Transactional
@@ -164,10 +154,14 @@ public class IncidentService {
         incidentRepository.save(incident);
     }
 
-    /**
-     * Called when a supervisor submits a resolution report from the Android app.
-     * Feeds the closed-loop RAG knowledge base.
-     */
+    @Transactional
+    public Incident updateIncidentStatus(Long incidentId, Incident.IncidentStatus status) {
+        Incident incident = incidentRepository.findById(incidentId)
+                .orElseThrow(() -> new NoSuchElementException("Incident not found: " + incidentId));
+        incident.setStatus(status);
+        return incidentRepository.save(incident);
+    }
+
     @Transactional
     public ResolvedIncident resolveIncident(ResolutionReportRequest request, Long resolvingSupervisorId) {
         Incident incident = incidentRepository.findById(request.getIncidentId())
@@ -175,6 +169,10 @@ public class IncidentService {
 
         Supervisor supervisor = supervisorRepository.findById(resolvingSupervisorId)
                 .orElseThrow(() -> new NoSuchElementException("Supervisor not found: " + resolvingSupervisorId));
+
+        if (!supervisor.getVlan().getId().equals(incident.getVlan().getId())) {
+            throw new SecurityException("Supervisor is not assigned to VLAN " + incident.getVlan().getVlanNumber());
+        }
 
         incident.setStatus(Incident.IncidentStatus.RESOLVED);
         incidentRepository.save(incident);
@@ -190,38 +188,59 @@ public class IncidentService {
                 .build();
 
         resolved = resolvedIncidentRepository.save(resolved);
-
-        // Feed the RAG knowledge base
         knowledgeBaseIndexingService.indexResolvedIncident(resolved);
 
         return resolved;
     }
 
     @Transactional(readOnly = true)
-    public List<Incident> getOpenIncidents() {
-        return incidentRepository.findByStatus(Incident.IncidentStatus.OPEN);
+    public List<Map<String, Object>> getOpenIncidents() {
+        return incidentRepository.findAll().stream()
+                .filter(i -> i.getStatus() != Incident.IncidentStatus.RESOLVED)
+                .map(i -> {
+                    Map<String, Object> dto = new LinkedHashMap<>();
+                    dto.put("id", i.getId());
+                    dto.put("type", i.getType().name());
+                    dto.put("severity", i.getSeverity().name());
+                    dto.put("detectedAt", i.getDetectedAt().toString());
+                    dto.put("status", i.getStatus().name());
+                    dto.put("rawDiagnostics", i.getRawDiagnostics());
+                    dto.put("node", Map.of(
+                            "id", i.getNode().getId(),
+                            "hostname", i.getNode().getHostname(),
+                            "ipAddress", i.getNode().getIpAddress(),
+                            "status", i.getNode().getStatus().name()
+                    ));
+                    dto.put("vlan", Map.of(
+                            "id", i.getVlan().getId(),
+                            "vlanNumber", i.getVlan().getVlanNumber(),
+                            "name", i.getVlan().getName()
+                    ));
+                    return dto;
+                })
+                .toList();
     }
 
-    /**
-     * Full notification history for the requesting supervisor - used by the
-     * Android app's incident feed so the list survives app reinstalls/missed
-     * pushes, not just live FCM triggers.
-     */
     @Transactional(readOnly = true)
     public List<IncidentDetailDto> getMessagesForSupervisor(Long supervisorId) {
         return snsMessageRepository.findBySupervisorIdOrderByCreatedAtDesc(supervisorId).stream()
-                .map(message -> IncidentDetailDto.builder()
-                        .incidentId(message.getIncident().getId())
-                        .snsMessageId(message.getId())
-                        .nodeHostname(message.getIncident().getNode().getHostname())
-                        .vlanNumber(message.getIncident().getVlan().getVlanNumber())
-                        .incidentType(message.getIncident().getType().name())
-                        .severity(message.getIncident().getSeverity().name())
-                        .detectedAt(message.getIncident().getDetectedAt().toString())
-                        .ragNarrative(message.getRagNarrative())
-                        .structuredDetails(message.getStructuredDetails())
-                        .status(message.getStatus().name())
-                        .build())
+                .map(this::toDetailDto)
                 .toList();
+    }
+
+    private IncidentDetailDto toDetailDto(SnsMessage message) {
+        Incident incident = message.getIncident();
+        return IncidentDetailDto.builder()
+                .incidentId(incident.getId())
+                .snsMessageId(message.getId())
+                .nodeHostname(incident.getNode().getHostname())
+                .vlanNumber(incident.getVlan().getVlanNumber())
+                .incidentType(incident.getType().name())
+                .severity(incident.getSeverity().name())
+                .detectedAt(incident.getDetectedAt().toString())
+                .ragNarrative(message.getRagNarrative())
+                .structuredDetails(message.getStructuredDetails())
+                .status(message.getStatus().name())
+                .build();
     }
 }

@@ -13,6 +13,7 @@ import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/incidents")
@@ -21,25 +22,19 @@ public class IncidentController {
 
     private final IncidentService incidentService;
 
-    /** Desktop NOC console - list of currently open incidents across the mesh */
+    /** Desktop NOC console & MCP - list of currently active (non-resolved) incidents */
     @GetMapping("/open")
-    public ResponseEntity<List<Incident>> getOpenIncidents() {
+    public ResponseEntity<List<Map<String, Object>>> getOpenIncidents() {
         return ResponseEntity.ok(incidentService.getOpenIncidents());
     }
 
-    /** Android app - full notification history for the logged-in supervisor (incident feed) */
+    /** Android app & MCP - notification history for the logged-in supervisor */
     @GetMapping("/sns-message/mine")
     public ResponseEntity<List<IncidentDetailDto>> getMyMessages(@AuthenticationPrincipal Jwt jwt) {
         Long supervisorId = jwt.getClaim("supervisorId");
         return ResponseEntity.ok(incidentService.getMessagesForSupervisor(supervisorId));
     }
 
-    /**
-     * Android app - authenticated pull of full incident content after receiving
-     * a silent FCM trigger. Supervisor identity comes from the validated JWT, not
-     * a client-supplied parameter, so a supervisor can only ever pull their own
-     * assigned incidents.
-     */
     @GetMapping("/sns-message/{snsMessageId}")
     public ResponseEntity<IncidentDetailDto> getIncidentDetail(
             @PathVariable Long snsMessageId,
@@ -60,17 +55,31 @@ public class IncidentController {
         return ResponseEntity.ok().build();
     }
 
-    /**
-     * Android app - resolution report submission. This is the closed feedback loop
-     * that grows the RAG knowledge base.
-     */
+    /** MCP / NOC status update endpoint */
+    @PatchMapping("/{incidentId}/status")
+    public ResponseEntity<Map<String, Object>> updateStatus(
+            @PathVariable Long incidentId,
+            @RequestBody Map<String, String> body) {
+        Incident.IncidentStatus status = Incident.IncidentStatus.valueOf(body.get("status").toUpperCase());
+        Incident updated = incidentService.updateIncidentStatus(incidentId, status);
+        return ResponseEntity.ok(Map.of(
+                "incidentId", updated.getId(),
+                "status", updated.getStatus().name()
+        ));
+    }
+
     @PostMapping("/resolve")
-    public ResponseEntity<ResolvedIncident> resolveIncident(
+    public ResponseEntity<Map<String, Object>> resolveIncident(
             @Valid @RequestBody ResolutionReportRequest request,
             @AuthenticationPrincipal Jwt jwt) {
 
         Long supervisorId = jwt.getClaim("supervisorId");
         ResolvedIncident resolved = incidentService.resolveIncident(request, supervisorId);
-        return ResponseEntity.ok(resolved);
+        return ResponseEntity.ok(Map.of(
+                "resolvedIncidentId", resolved.getId(),
+                "incidentId", resolved.getOriginalIncident().getId(),
+                "vlanNumber", resolved.getVlanNumber(),
+                "vectorDocId", resolved.getVectorDocId() == null ? "" : resolved.getVectorDocId()
+        ));
     }
 }

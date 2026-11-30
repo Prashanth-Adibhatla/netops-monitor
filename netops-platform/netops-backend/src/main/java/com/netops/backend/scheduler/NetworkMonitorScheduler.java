@@ -4,6 +4,7 @@ import com.netops.backend.entity.Incident;
 import com.netops.backend.entity.NetworkNode;
 import com.netops.backend.repository.NetworkNodeRepository;
 import com.netops.backend.service.IncidentService;
+import com.netops.backend.service.NetopsSimulatorService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -15,11 +16,8 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 
 /**
- * Polls node heartbeat timestamps on a fixed schedule. Any node whose last heartbeat
- * exceeds the configured inactivity threshold triggers a fresh incident.
- *
- * Per architecture decision: NO cooldown/debounce logic. Every detected inactivity
- * window generates a new incident + notification, even for flapping links.
+ * Polls simulated/real node heartbeats on a fixed schedule. Any node whose last
+ * heartbeat exceeds the inactivity threshold triggers a NODE_INACTIVITY incident.
  */
 @Slf4j
 @Component
@@ -28,13 +26,15 @@ public class NetworkMonitorScheduler {
 
     private final NetworkNodeRepository nodeRepository;
     private final IncidentService incidentService;
+    private final NetopsSimulatorService simulatorService;
 
     @Value("${netops.monitor.inactivity-threshold-seconds:60}")
     private long inactivityThresholdSeconds;
 
-    /** Runs every 15 seconds - adjust via netops.monitor.poll-interval-ms */
     @Scheduled(fixedRateString = "${netops.monitor.poll-interval-ms:15000}")
     public void checkForInactiveNodes() {
+        simulatorService.refreshHealthyHeartbeats();
+
         Instant threshold = Instant.now().minus(inactivityThresholdSeconds, ChronoUnit.SECONDS);
 
         List<NetworkNode> inactiveNodes = nodeRepository
@@ -53,15 +53,10 @@ public class NetworkMonitorScheduler {
             incidentService.raiseIncident(
                     node,
                     Incident.IncidentType.NODE_INACTIVITY,
-                    determineSeverity(node),
+                    Incident.Severity.HIGH,
                     buildRawDiagnostics(node, threshold)
             );
         }
-    }
-
-    private Incident.Severity determineSeverity(NetworkNode node) {
-        // Simple heuristic - can be extended with link-count/mesh-criticality weighting
-        return Incident.Severity.HIGH;
     }
 
     private String buildRawDiagnostics(NetworkNode node, Instant threshold) {
